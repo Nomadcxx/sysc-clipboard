@@ -27,6 +27,10 @@ const (
 	maxOutgoingSources = 4
 	ownerCommandQueue  = 4
 	ownerPollInterval  = 25 * time.Millisecond
+	// restoreDelay is how long the clipboard stays empty before an exited
+	// owner\'s selection is offered again. An application that replaces its own
+	// copy also empties the clipboard, a moment before the new one arrives.
+	restoreDelay       = 200 * time.Millisecond
 	seatBindingVersion = 10
 )
 
@@ -145,6 +149,10 @@ type Owner struct {
 	// be offered again after that owner exits. It is nil whenever the current
 	// selection was not captured.
 	backup *selectionBackup
+	// abandoned is an exited owner's selection, offered again at restoreAt
+	// unless another selection arrives first.
+	abandoned *selectionBackup
+	restoreAt time.Time
 	// A server-created offer stays registered in the Wayland context until
 	// wl_display.delete_id arrives. Do not create a replacement selection
 	// before that acknowledgement, because a compositor may reuse its ID.
@@ -333,12 +341,13 @@ func (owner *Owner) Run(ctx context.Context) error {
 			}
 			return err
 		}
-		if !ready {
+		if ready {
+			if err := owner.backend.dispatch(); err != nil {
+				return err
+			}
 			continue
 		}
-		if err := owner.backend.dispatch(); err != nil {
-			return err
-		}
+		owner.adoptAbandoned()
 	}
 }
 
@@ -489,6 +498,7 @@ func (owner *Owner) handleSelection(offer dataControlOffer) {
 	owner.ownSourceCancelled = false
 	backup := owner.backup
 	owner.backup = nil
+	owner.abandoned = nil
 	owner.generation++
 	owner.generationErr = nil
 	if owner.options.SetGeneration != nil && !owner.enqueueCapture(captureJob{
@@ -506,7 +516,8 @@ func (owner *Owner) handleSelection(offer dataControlOffer) {
 	if offer == nil {
 		owner.currentOfferID = 0
 		if !cleared && backup != nil {
-			owner.adoptBackup(backup)
+			owner.abandoned = backup
+			owner.restoreAt = time.Now().Add(restoreDelay)
 		}
 		return
 	}
@@ -631,6 +642,7 @@ func (owner *Owner) restore(metadata protocol.Entry, payload []byte) error {
 }
 
 func (owner *Owner) offerPayload(metadata protocol.Entry, payload []byte) error {
+	owner.abandoned = nil
 	if len(owner.sources) >= maxOutgoingSources {
 		return ErrSourceLimit
 	}
@@ -713,7 +725,14 @@ func (owner *Owner) removeSource(id uint32) {
 	_ = state.source.destroy()
 }
 
-func (owner *Owner) adoptBackup(backup *selectionBackup) {
+// adoptAbandoned runs only when no event is waiting, so a selection that has
+// already arrived has cleared it.
+func (owner *Owner) adoptAbandoned() {
+	if owner.abandoned == nil || time.Now().Before(owner.restoreAt) {
+		return
+	}
+	backup := owner.abandoned
+	owner.abandoned = nil
 	if owner.manager == nil || owner.device == nil {
 		return
 	}

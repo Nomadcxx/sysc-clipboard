@@ -608,6 +608,42 @@ func TestOwnerHonoursClearOfItsOwnSelection(t *testing.T) {
 	}
 }
 
+// A browser drops its old source before it offers the next copy, so the
+// clipboard is empty for a moment. The old text must not come back over the
+// new copy; an application that really went away still gets it restored.
+func TestOwnerDoesNotRestoreOverANewCopy(t *testing.T) {
+	for _, replaced := range []bool{true, false} {
+		t.Run(map[bool]string{true: "new copy follows", false: "nothing follows"}[replaced], func(t *testing.T) {
+			backend := newFakeBackend()
+			runTestOwner(t, backend, OwnerOptions{})
+			first := &fakeOffer{idValue: 10, payload: []byte("old copy")}
+			backend.push(func() {
+				backend.device.emitDataOffer(first)
+				first.emitMIME("text/plain")
+				backend.device.emitSelection(first)
+			})
+			waitFor(t, first.isDestroyed)
+
+			backend.push(func() { backend.device.emitSelection(nil) })
+			if !replaced {
+				waitFor(t, func() bool { return backend.manager.createdCount() == 1 })
+				return
+			}
+			second := &fakeOffer{idValue: 11, payload: []byte("new copy")}
+			backend.push(func() {
+				backend.device.emitDataOffer(second)
+				second.emitMIME("text/plain")
+				backend.device.emitSelection(second)
+			})
+			waitFor(t, second.isDestroyed)
+			time.Sleep(restoreDelay + 4*ownerPollInterval)
+			if got := backend.manager.createdCount(); got != 0 {
+				t.Fatalf("restored the old copy %d times over the new one", got)
+			}
+		})
+	}
+}
+
 func TestOwnerDoesNotReAdoptAnEarlierSelection(t *testing.T) {
 	backend := newFakeBackend()
 	runTestOwner(t, backend, OwnerOptions{})
